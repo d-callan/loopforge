@@ -29,7 +29,9 @@ loopforge/
 │   ├── spec/
 │   │   ├── schema.py           # Pydantic v2 models for loop.spec.yaml
 │   │   └── loader.py           # YAML load, schema + invariant validation
+│   ├── registry.py             # Resolves loop names/aliases, gate metrics, backends, comparator fns; entry_points() plugins
 │   ├── runtime/                # Deterministic, pre-verified infra (agent read-only)
+│   │   ├── types.py            # Shared dataclasses: ReadRecord/ReadBatch/PilotConfig/FocusState/WaveObservation
 │   │   ├── streamers.py        # ReadSource transport (byte-budgeted, SSRF-safe, retry/prefetch) + sort-bias guard
 │   │   ├── pipes.py            # Zero-BAM FIFO/subprocess pipes, RSS + temp-disk accounting
 │   │   ├── state.py            # Bounded-RAM Accumulator ABC & wave checkpointing
@@ -60,7 +62,9 @@ loopforge/
 │   ├── fixtures/               # Tiny synthetic FASTQ/CRAM/reference + mock CLI tool
 │   └── integration/            # End-to-end mock-agent + real-eval parity test
 └── examples/
-    └── kmer_count.spec.yaml    # Minimal runnable reference spec
+    └── kmer_count/             # Minimal runnable reference loop
+        ├── loop.spec.yaml
+        └── adapter.py          # Hand-written example adapter
 ```
 
 ### 2.2 `loop.spec.yaml` Schema (`src/loopforge/spec/schema.py`)
@@ -121,9 +125,11 @@ stages:
     trigger: "after_convergence"
     description: "Mask settled abundant features (k=31) and stream remaining reads for rare tail"
 
+native_kernels: []                 # Optional pre-compiled C99/OpenMP helpers (declared, never LLM-generated)
+
 outputs:
   primary_files: ["quant.tsv", "de_results.tsv"]
-  archive_format: "focaloop.tar.zst"
+  archive_format: "focaloop.tar.zst"   # Format name kept for Focaloop-ecosystem interop
   state_requirements:              # Capability-driven archive validation (files, prefixes, or Parquet tables)
     - { path: "state.parquet", kind: "file" }
     - { path: "metadata.parquet", kind: "file" }
@@ -131,15 +137,24 @@ outputs:
 
 reference_eval:
   reference_command: "salmon quant -i {index} -l A -1 {r1} -2 {r2} -o {out_dir}"
+  # Template vars ({index},{r1},{r2},{out_dir}) must map to keys declared on each dataset
+  # or reserved runtime vars ({out_dir}); spec/loader.py rejects unknown template vars.
   datasets:
     - id: "synthetic_cohort_small"
-      source: "fixtures://rna_titration_mini"
+      source: "fixtures://rna_titration_mini"     # fixtures:// resolves via registry fixtures.yaml
       ground_truth: "fixtures://rna_titration_mini/truth.tsv"
+      vars: { index: "fixtures://salmon_idx_mini", r1: "r1.fq.gz", r2: "r2.fq.gz" }
+  comparison:                      # How eval compares primary outputs vs reference
+    join_keys: ["feature_id"]
+    columns:
+      log2fc: { comparator: "pearson_r", threshold: "min_pearson_r" }
+      est_counts: { comparator: "pearson_r_bottom_tertile", threshold: "min_rare_tail_r" }
   thresholds:
     min_pearson_r: 0.95
     min_rare_tail_r: 0.90            # Bottom 33% expressed features
     max_order_bias_delta: 0.02       # Drift between original vs shuffled input stream
-    min_temp_disk_reduction_x: 5.0
+    min_temp_disk_reduction_x: 5.0   # Resource thresholds warn by default
+    enforce_resource_thresholds: false  # true => resource misses are FAIL, not WARN
 ```
 
 **Static Invariant Checks (`spec/loader.py`):**
@@ -147,11 +162,18 @@ reference_eval:
 - Reject `coordinate_sorted_allowed: true` if `convergence_gate` can stop before `1.0` without an explicit `slice_strategy: random_block`.
 - Reject specs without at least one `reference_eval` dataset and numeric parity threshold.
 - Reject `backends` categories outside the explicitly supported registry (anti-abstraction rule: avoid speculative interfaces like `peak-caller` that conflict with zero-BAM contracts).
+- Reject `convergence_gate.metric` values that do not resolve to a registered `gates.py` evaluator via `registry.py`.
+- Reject `reference_eval` template vars not declared on the dataset (`vars`) or in the reserved runtime set (`{out_dir}`).
+- Reject `comparison.columns` referencing comparators not in the `metrics.py` comparator registry.
 - Enforce actionable errors: all registry/spec lookup failures must name the registry, the missing key, and available options.
 
 ### 2.3 Deterministic Runtime Infrastructure (`src/loopforge/runtime/`)
 
-Implement with zero LLM calls and full unit test coverage:
+Implement with zero LLM calls and full unit test coverage.
+
+**`runtime/types.py`** defines the shared dataclasses every other module (and the `DomainAdapter` contract) uses: `ReadRecord` (name, seq, qual, mate info), `ReadBatch` (records + `network_bytes` + `local_bytes`), `PilotConfig` (detected layout/params), `FocusState` (settled-feature mask), `WaveObservation` (typed feature/sample deltas), and `Availability` (backend probe result: available / unavailable + reason).
+
+**`registry.py`** is the single resolution point for: loop names + `aliases` → specs, `convergence_gate.metric` → `gates.py` evaluators, `backends.<category>` → `Backend` implementations, and `comparison` comparator names → `metrics.py` functions. Third-party `entry_points()` loading normalizes `SelectableGroups` (Python 3.10+) and wraps factories so resolution returns instances lazily — a broken plugin fails only on its own name.
 
 1. **`streamers.py` (Transport-Only Unification):**
    - `ReadSource` protocol (`open`, `read_batch(max_bytes) -> ReadBatch(records, network_bytes, local_bytes)`, `bytes_consumed`, `exhausted`, `close`) with shared `SourceBase` handling retry/backoff, byte accounting, prefetching, and SSRF URL validation.
@@ -159,6 +181,7 @@ Implement with zero LLM calls and full unit test coverage:
    - **Important semantic boundary:** Unify *transport and byte accounting* only—do **not** flatten domain record semantics (e.g., paired-end interleaving vs. per-sample cohort accounting); `DomainAdapter` adapts `ReadRecord` to its internal representation.
    - `SortOrderGuard`: Samples `pilot_reads` + tail check; if `coordinate_sorted_allowed=False` and read names/coordinates show genomic sort order in an unindexed file, raises `SortedStreamError` instructing the user to shuffle or index.
    - `ShuffledStreamer`: Deterministic seeded permutation wrapper used by `eval/` to test sampling-order invariance.
+   - `build_source(uri, hints) -> ReadSource` factory (in `registry.py`): the one place new transports are registered so a new source kind becomes available to every loop without touching runtime code.
 
 2. **`pipes.py`:**
    - `ZeroBamPipeline`: Launches `core_tools` connected via OS named FIFOs (`os.mkfifo` in `/dev/shm` or temp dir) or `subprocess.Popen` stdout→stdin chains.
@@ -174,7 +197,7 @@ Implement with zero LLM calls and full unit test coverage:
      - Returns `GateDecision(converged: bool, metric_value: float, wave_index: int, fraction_streamed: float)`.
 
 4. **`data_assets.py`:**
-   - Resolves external reference panels/sketches through the layered chain (`FOCALOOP_DATA_DIR` → XDG cache → `sys.prefix`/CVMFS → verified download), respecting `FOCALOOP_OFFLINE > per-call flag > FOCALOOP_DATA_AUTO_DOWNLOAD > default`.
+   - Resolves external reference panels/sketches through the layered chain (`LOOPFORGE_DATA_DIR` → XDG cache → `sys.prefix`/CVMFS → verified download), respecting `LOOPFORGE_OFFLINE > per-call flag > LOOPFORGE_DATA_AUTO_DOWNLOAD > default`.
    - Supports `--resource-<key>` user overrides **only** with explicit `--resource-<key>-release` identity (refuses anonymous overrides).
    - Records resolved `(key, release, sha256, provenance)` in `metadata.parquet` and logs any cross-release transitions in `query_log.parquet` so re-queries never silently drift.
 
@@ -230,7 +253,7 @@ class DomainAdapter(ABC):
 ### 2.5 Deterministic Lowering (`src/loopforge/lowering/`)
 
 Given a validated `loop.spec.yaml` + a passing `DomainAdapter` module:
-- `runner_gen.py`: Generates a standalone Python CLI (`<loop_name>/run.py`) wiring `WaveStreamer` → `ZeroBamPipeline` → `DomainAdapter` → `Accumulator` → `Gate` → `ArchiveWriter`, automatically exposing `--full-depth` and `--max-waves`.
+- `runner_gen.py`: Generates a standalone Python CLI (`<loop_name>/run.py`) wiring `build_source()` → `ZeroBamPipeline` → `DomainAdapter` → `Accumulator` → `Gate` → `ArchiveWriter`, automatically exposing `--full-depth` and `--max-waves`.
 - `container_gen.py`: Generates `Dockerfile` + `environment.yml` pinning exact `core_tools` versions + `loopforge-runtime`.
 - `workflow_gen.py`: Generates a **starter Galaxy XML scaffold** (macro-pinned version/container + `<outputs>` for primary files and `focaloop.tar.zst`). Production Galaxy XMLs with nested `<conditional>` trees, collections, and data-table selectors remain **hand-finished** and validated with `planemo` / XML lint in CI. Optional workflow-target hooks (e.g., Nextflow DSL2 or Snakemake stubs) can be added as extensions.
 
@@ -241,22 +264,22 @@ Executed via `loopforge build --spec <path> --out <dir> [--max-repairs 4]`:
 1. **Plan:** Parse `loop.spec.yaml`, inspect `--help` output of the pinned `core_tools` inside their container, and summarize exact CLI flags/output formats.
 2. **Generate Adapter:** Prompt LLM with `DomainAdapter` ABC, `spec`, and tool `--help` to emit **only** `adapter.py` + `test_adapter_unit.py`.
 3. **Static Guardrails:**
-   - AST check on `adapter.py`: forbid modifying `loopforge.runtime`, forbid writing `*.bam`/`*.sam`, require `DomainAdapter` subclass.
-   - Run `ruff` + `mypy --strict` + `pytest test_adapter_unit.py`.
-4. **Dry Run:** Execute `lowering/runner_gen.py` on the spec's synthetic fixture in `sandbox.py`.
+   - AST check on `adapter.py`: require `DomainAdapter` subclass; forbid importing `subprocess`/`os.system`, opening FIFOs itself, direct network clients (`requests`/`httpx`/`urllib`), or writes outside its provided workdir — the adapter maps argv/filters/parsing only; `ZeroBamPipeline` owns process execution.
+   - Run `ruff` + `mypy --strict` + `pytest test_adapter_unit.py`. **Trust note:** the agent's own unit tests are scaffolding, not the acceptance gate — acceptance is decided exclusively by the parity eval below.
+4. **Dry Run:** Execute `lowering/runner_gen.py` on the spec's synthetic fixture in `sandbox.py` (isolated workdir, fixtures mounted read-only, no network/creds).
 5. **Parity Eval (`eval/runner.py`):** Run unmodified `reference_command` vs. generated loop.
 6. **Repair Loop:** On failure (lint, runtime, or parity below threshold), feed the **structured failure diff** (e.g., `pearson_r=0.81 < 0.95`, `rare_tail_r=0.72 < 0.90`, `forbidden intermediate created: tmp.bam`) back to the LLM to patch `adapter.py` only. Abort after `max_repairs` with full diagnostic bundle.
 
 ### 2.7 Reference-Parity Evaluation Harness (`src/loopforge/eval/`)
 
-Executed standalone via `loopforge eval --spec <path> --adapter <path> --out <report_dir>`:
+Executed standalone via `loopforge eval --spec <path> --adapter <path> --out <report_dir>` (requires a container runtime — Docker or Apptainer — for `core_tools[].container` execution):
 
 1. **Baseline Run:** Executes `reference_eval.reference_command` in a clean temp directory using the pinned container; records wall time, CPU-s, peak RSS, and cumulative bytes written to disk.
 2. **Closed-Loop Run:** Executes the lowered loop on the same dataset(s); records the same resource metrics + wave count + stopping depth fraction.
 3. **Order-Invariance Run:** Executes the closed-loop run on a deterministically shuffled copy of the input stream (`ShuffledStreamer`) and measures result drift vs. the unshuffled closed-loop run.
 4. **Concordance & Integrity Checks (`metrics.py`):**
-   - Primary output parity vs. reference output (and vs. `ground_truth` if provided): Pearson/Spearman $r$, precision/recall/F1, and **rare-tail parity** (bottom tertile of signal).
-   - Archive validation: `.focaloop.tar.zst` unpacks cleanly, `sha256` manifest verifies, `loopforge query` returns non-empty valid rows.
+   - Joins primary outputs vs. reference outputs on `comparison.join_keys` and applies the `comparison.columns` comparators (registered in the `metrics.py` comparator registry: `pearson_r`, `spearman_r`, `pearson_r_bottom_tertile`, `precision_recall_f1`, `jaccard`, `max_abs_delta`), each gated by its named threshold — resource thresholds (`min_temp_disk_reduction_x`, etc.) emit WARN unless `enforce_resource_thresholds: true`.
+   - Archive validation: `.focaloop.tar.zst` unpacks cleanly, `sha256` manifest verifies, `loopforge query` returns non-empty valid rows for every declared `query_modes` entry.
 5. **Outputs:**
    - `eval_report.json` (all metrics, resource ratios, container digests, git commit, `verdict: PASS | FAIL`).
    - `EVAL_REPORT.md` (summary table comparing Reference vs. Generated Loop).
@@ -282,7 +305,7 @@ loopforge-registry/
 ├── loops/
 │   └── <domain>/<loop_name>/
 │       ├── loop.spec.yaml          # Human-reviewed scientific contract
-│       ├── fixtures.yaml           # Checksummed public accessions or small test data URLs
+│       ├── fixtures.yaml           # Maps fixtures:// URIs to checksummed accessions/test data
 │       ├── generated/              # Verified adapter.py + Galaxy XML scaffold (optional other targets)
 │       └── evals/
 │           ├── eval_report.json    # CI-signed parity & resource report
@@ -304,8 +327,8 @@ loopforge-registry/
 Execute in order; each milestone must have passing tests before advancing:
 
 - **M0 — Project Scaffold & Spec Schema:** `pyproject.toml`, `spec/schema.py`, `spec/loader.py`, `cli.py` (`validate-spec`), unit tests for valid/invalid specs (including sort-order invariant).
-- **M1 — Deterministic Runtime & Archive:** Implement `streamers.py`, `pipes.py` (with forbidden-intermediate watcher), `state.py`, `gates.py`, `archive.py`, `query.py`. Test using a deterministic mock CLI tool (e.g., a toy Python k-mer/word counter reading stdin).
-- **M2 — Adapter Contract & Lowering:** Implement `adapter/base.py` and `lowering/{runner_gen,container_gen,workflow_gen}.py`. Verify a hand-written `examples/kmer_count` adapter runs end-to-end and produces a valid `.focaloop.tar.zst`.
+- **M1 — Deterministic Runtime, Registry & Archive:** Implement `runtime/types.py`, `registry.py`, `streamers.py`, `pipes.py` (with forbidden-intermediate watcher), `state.py`, `gates.py`, `data_assets.py`, `archive.py`, `query.py`, `backends/base.py`. Test using a deterministic mock CLI tool (e.g., a toy Python k-mer/word counter reading stdin).
+- **M2 — Adapter Contract & Lowering:** Implement `adapter/base.py` and `lowering/{runner_gen,container_gen,workflow_gen}.py`. Verify a hand-written `examples/kmer_count/` (`loop.spec.yaml` + `adapter.py`) runs end-to-end and produces a valid `.focaloop.tar.zst`.
 - **M3 — Evaluation Harness:** Implement `eval/{runner,metrics,resources,report}.py` and `loopforge eval`. Verify it catches a deliberately broken adapter (e.g., one that drops rare features or writes a `.bam` file) as `FAIL`, and passes the hand-written example.
-- **M4 — Constrained Agentic Builder:** Implement `agent/{llm,sandbox,prompts,builder}.py` and `loopforge build`. Test with both a deterministic mock LLM (in CI) and a live LLM on `examples/kmer_count.spec.yaml` + one real bioinformatics tool (e.g., `salmon` or `minimap2` on a tiny fixture).
+- **M4 — Constrained Agentic Builder:** Implement `agent/{llm,sandbox,prompts,builder}.py` and `loopforge build`. Test with both a deterministic mock LLM (in CI) and a live LLM on `examples/kmer_count/loop.spec.yaml` + one real bioinformatics tool (e.g., `salmon` or `minimap2` on a tiny fixture).
 - **M5 — `loopforge-registry` Bootstrap:** Create the companion repo layout, `pr-verify.yml` GitHub Action calling `loopforge eval`, and seed it with the first verified example + `eval_report.json`.
