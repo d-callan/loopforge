@@ -30,18 +30,21 @@ loopforge/
 │   │   ├── schema.py           # Pydantic v2 models for loop.spec.yaml
 │   │   └── loader.py           # YAML load, schema + invariant validation
 │   ├── runtime/                # Deterministic, pre-verified infra (agent read-only)
-│   │   ├── streamers.py        # Wave streaming, pseudo-random block sampling, sort-bias guard
+│   │   ├── streamers.py        # ReadSource transport (byte-budgeted, SSRF-safe, retry/prefetch) + sort-bias guard
 │   │   ├── pipes.py            # Zero-BAM FIFO/subprocess pipes, RSS + temp-disk accounting
 │   │   ├── state.py            # Bounded-RAM Accumulator ABC & wave checkpointing
 │   │   ├── gates.py            # Convergence gates (delta, noise/var ratio, breadth) + fallback
-│   │   ├── archive.py          # .focaloop.tar.zst Parquet writer/reader + sha256 manifest
-│   │   └── query.py            # Archive query engine + sequential alpha-investing control
+│   │   ├── data_assets.py      # Layered asset resolver (env/cache/CVMFS/download) + identity-pinned overrides
+│   │   ├── archive.py          # .focaloop.tar.zst Parquet writer/reader + capability-driven validation
+│   │   └── query.py            # Capability-dispatched query engine + sequential alpha-investing control
+│   ├── backends/               # Optional swappable statistical backends (e.g., DE: pydeseq2 vs opt-in edgeR)
+│   │   └── base.py             # Backend Protocol + Availability check (opt-in heavy deps stay external)
 │   ├── adapter/                # Interface contract that agent-generated code must implement
-│   │   └── base.py             # DomainAdapter ABC + typed WaveObservation / PilotConfig
+│   │   └── base.py             # DomainAdapter ABC + SimpleNamespace-backed AdapterConfig
 │   ├── lowering/               # Deterministic code/package generation (no LLM)
 │   │   ├── runner_gen.py       # Emits standalone CLI entrypoint wrapping DomainAdapter + runtime
 │   │   ├── container_gen.py    # Emits Dockerfile / Conda env YAML from pinned tool versions
-│   │   └── workflow_gen.py     # Emits Galaxy XML wrapper & Nextflow DSL2 module stub
+│   │   └── workflow_gen.py     # Emits starter Galaxy XML scaffold (hand-finished); optional Nextflow/Snakemake extension hooks
 │   ├── agent/                  # Constrained agentic workflow
 │   │   ├── llm.py              # Model-agnostic OpenAI-compatible client + structured output
 │   │   ├── sandbox.py          # Isolated workdir runner (no network/creds during adapter tests)
@@ -67,6 +70,7 @@ Every loop is defined by a declarative YAML file validated with Pydantic v2:
 ```yaml
 spec_version: "0.1"
 name: "expression-loop-example"
+aliases: ["panexpr"]               # Optional legacy/CLI aliases
 domain: "transcriptomics"          # transcriptomics | variants | chromatin | microbiome | assembly | annotation | other
 
 core_tools:
@@ -79,11 +83,21 @@ core_tools:
     container: "quay.io/biocontainers/fastp:0.23.4--hadf994f_3"
     role: "trimmer"
 
+data_assets:                       # Optional external reference panels/sketches (never bundled in wheel)
+  - key: "host_depletion_sketch"
+    required: false
+    allow_user_override: true      # User override requires explicit --resource-<key>-release identity
+
+backends:                          # Optional swappable statistical backends (anti-abstraction: only real categories)
+  de:
+    default: "pydeseq2"
+    optional: ["edger"]            # Heavy opt-in deps (e.g. R) checked via Backend.available()
+
 input_contract:
-  formats: ["fastq.gz", "cram", "sra"]
+  formats: ["fastq.gz", "cram", "sra", "logan_unitig"]
   coordinate_sorted_allowed: false   # If false, runtime rejects sorted unindexed FASTQ
   pilot_reads: 50000
-  wave_reads: 250000
+  wave_byte_budget: 67108864       # Byte-budgeted transport (64 MiB/wave) alongside read counts
 
 stages:
   sense_and_route:
@@ -110,6 +124,10 @@ stages:
 outputs:
   primary_files: ["quant.tsv", "de_results.tsv"]
   archive_format: "focaloop.tar.zst"
+  state_requirements:              # Capability-driven archive validation (files, prefixes, or Parquet tables)
+    - { path: "state.parquet", kind: "file" }
+    - { path: "metadata.parquet", kind: "file" }
+  query_modes: ["warm_sql", "de_contrast"]  # Empty list [] = query explicitly unsupported (e.g. annotation-only)
 
 reference_eval:
   reference_command: "salmon quant -i {index} -l A -1 {r1} -2 {r2} -o {out_dir}"
@@ -128,19 +146,24 @@ reference_eval:
 - Reject specs missing pinned `version` + `container` for every entry in `core_tools`.
 - Reject `coordinate_sorted_allowed: true` if `convergence_gate` can stop before `1.0` without an explicit `slice_strategy: random_block`.
 - Reject specs without at least one `reference_eval` dataset and numeric parity threshold.
+- Reject `backends` categories outside the explicitly supported registry (anti-abstraction rule: avoid speculative interfaces like `peak-caller` that conflict with zero-BAM contracts).
+- Enforce actionable errors: all registry/spec lookup failures must name the registry, the missing key, and available options.
 
 ### 2.3 Deterministic Runtime Infrastructure (`src/loopforge/runtime/`)
 
 Implement with zero LLM calls and full unit test coverage:
 
-1. **`streamers.py`:**
-   - `WaveStreamer`: Yields fixed-size read/record waves (`wave_reads`) from local FASTQ/FASTQ.gz, indexed CRAM (`.crai` random window order), or HTTP/S3 byte-range requests.
+1. **`streamers.py` (Transport-Only Unification):**
+   - `ReadSource` protocol (`open`, `read_batch(max_bytes) -> ReadBatch(records, network_bytes, local_bytes)`, `bytes_consumed`, `exhausted`, `close`) with shared `SourceBase` handling retry/backoff, byte accounting, prefetching, and SSRF URL validation.
+   - Implementations: `LocalGzipSource`, `HttpRangeSource` (HTTP 206), `IndexedCramSource` (`.crai` random window order), `SraSource`, and `LoganUnitigSource`.
+   - **Important semantic boundary:** Unify *transport and byte accounting* only—do **not** flatten domain record semantics (e.g., paired-end interleaving vs. per-sample cohort accounting); `DomainAdapter` adapts `ReadRecord` to its internal representation.
    - `SortOrderGuard`: Samples `pilot_reads` + tail check; if `coordinate_sorted_allowed=False` and read names/coordinates show genomic sort order in an unindexed file, raises `SortedStreamError` instructing the user to shuffle or index.
    - `ShuffledStreamer`: Deterministic seeded permutation wrapper used by `eval/` to test sampling-order invariance.
 
 2. **`pipes.py`:**
    - `ZeroBamPipeline`: Launches `core_tools` connected via OS named FIFOs (`os.mkfifo` in `/dev/shm` or temp dir) or `subprocess.Popen` stdout→stdin chains.
    - Polls `/proc/<pid>/status` (or `resource.getrusage` / cgroup v2 `memory.peak`) for peak RSS and watches workdir for any files matching `forbidden_intermediates` (`*.bam`, `*.sam`), failing immediately if a tool leaks a forbidden intermediate to disk.
+   - Supports pre-compiled native C99/OpenMP helper kernels (declared in spec, never LLM-generated inside `adapter.py`).
 
 3. **`state.py` & `gates.py`:**
    - `Accumulator` tracks `current_state` and `previous_wave_state` in bounded-memory arrays/tables (`numpy` / `pyarrow`).
@@ -150,13 +173,17 @@ Implement with zero LLM calls and full unit test coverage:
      - `breadth_stabilization(prev_cov, curr_cov)`
      - Returns `GateDecision(converged: bool, metric_value: float, wave_index: int, fraction_streamed: float)`.
 
-4. **`archive.py` & `query.py`:**
-   - Writes `.focaloop.tar.zst` containing:
-     - `state.parquet` (per-sample feature state),
-     - `metadata.parquet` (sample sheet, tool versions, spec hash, convergence telemetry),
-     - `manifest.json` (`sha256` of every file + spec + reference container digest),
-     - `query_log.parquet` (initially empty; appended on each `loopforge query`).
+4. **`data_assets.py`:**
+   - Resolves external reference panels/sketches through the layered chain (`FOCALOOP_DATA_DIR` → XDG cache → `sys.prefix`/CVMFS → verified download), respecting `FOCALOOP_OFFLINE > per-call flag > FOCALOOP_DATA_AUTO_DOWNLOAD > default`.
+   - Supports `--resource-<key>` user overrides **only** with explicit `--resource-<key>-release` identity (refuses anonymous overrides).
+   - Records resolved `(key, release, sha256, provenance)` in `metadata.parquet` and logs any cross-release transitions in `query_log.parquet` so re-queries never silently drift.
+
+5. **`archive.py`, `query.py`, & `backends/`:**
+   - Writes `.focaloop.tar.zst` containing `state.parquet`, `metadata.parquet`, `manifest.json` (`sha256` of every file + spec + container digest + resolved data assets), and `query_log.parquet`.
+   - **Capability-driven validation & dispatch:** `archive.py` validates archives against `spec.outputs.state_requirements` (exact files, prefixes, or Parquet tables) rather than a hard-coded switch; `query.py` checks `spec.outputs.query_modes` and raises `QueryUnsupported` (listing supported modes) when unsupported.
    - `query.py` executes DuckDB/PyArrow SQL or Python predicates over `state.parquet` and updates an alpha-investing wealth ledger (`alpha_spend`, `alpha_wealth`) for sequential hypothesis testing.
+   - `backends/base.py`: `Backend` protocol with `available(ctx) -> Availability` so optional heavy backends (e.g., R/`edgeR`) stay out of default containers and fail/skip cleanly when absent.
+   - **Config & plugin discipline:** `AdapterConfig` is `types.SimpleNamespace`-backed (preserving `[]`/`in`/`del`, avoiding dict-method shadowing on param names like `items`/`keys`/`get`); external `entry_points()` discovery normalizes `SelectableGroups` for Python 3.10+ and wraps factories to return instances lazily.
 
 ### 2.4 Domain Adapter Contract (`src/loopforge/adapter/base.py`)
 
@@ -205,7 +232,7 @@ class DomainAdapter(ABC):
 Given a validated `loop.spec.yaml` + a passing `DomainAdapter` module:
 - `runner_gen.py`: Generates a standalone Python CLI (`<loop_name>/run.py`) wiring `WaveStreamer` → `ZeroBamPipeline` → `DomainAdapter` → `Accumulator` → `Gate` → `ArchiveWriter`, automatically exposing `--full-depth` and `--max-waves`.
 - `container_gen.py`: Generates `Dockerfile` + `environment.yml` pinning exact `core_tools` versions + `loopforge-runtime`.
-- `workflow_gen.py`: Generates a Galaxy tool XML wrapper (`.xml` declaring primary outputs + `focaloop.tar.zst`) and a Nextflow DSL2 `process` block.
+- `workflow_gen.py`: Generates a **starter Galaxy XML scaffold** (macro-pinned version/container + `<outputs>` for primary files and `focaloop.tar.zst`). Production Galaxy XMLs with nested `<conditional>` trees, collections, and data-table selectors remain **hand-finished** and validated with `planemo` / XML lint in CI. Optional workflow-target hooks (e.g., Nextflow DSL2 or Snakemake stubs) can be added as extensions.
 
 ### 2.6 Constrained Agentic Workflow (`src/loopforge/agent/builder.py`)
 
@@ -246,7 +273,7 @@ Executed standalone via `loopforge eval --spec <path> --adapter <path> --out <re
 
 ## 3. Repository 2: `loopforge-registry` (Community Specs & Evals)
 
-A separate lightweight repository modeled on **Galaxy IWC / nf-core / Bioconda** where scientists contribute specs and inspect verified benchmarks without touching the core engine:
+A separate lightweight repository modeled on **Galaxy IWC** (with optional community extensions for other workflow engines) where scientists contribute specs and inspect verified benchmarks without touching the core engine:
 
 ```text
 loopforge-registry/
@@ -256,19 +283,19 @@ loopforge-registry/
 │   └── <domain>/<loop_name>/
 │       ├── loop.spec.yaml          # Human-reviewed scientific contract
 │       ├── fixtures.yaml           # Checksummed public accessions or small test data URLs
-│       ├── generated/              # Verified adapter.py + lowered Galaxy XML / Nextflow module
+│       ├── generated/              # Verified adapter.py + Galaxy XML scaffold (optional other targets)
 │       └── evals/
 │           ├── eval_report.json    # CI-signed parity & resource report
 │           └── EVAL_REPORT.md      # Human-readable benchmark summary
 └── .github/workflows/
-    ├── pr-verify.yml               # Runs `loopforge validate-spec` + `loopforge eval` on PRs
+    ├── pr-verify.yml               # Runs `loopforge validate-spec` + `loopforge eval` + planemo/XML lint on PRs
     └── publish.yml                 # Updates registry.json, pushes container/Bioconda/ToolShed PRs
 ```
 
 ### Community Contribution & Trust Flow
 1. A contributor opens a PR adding `loops/<domain>/<loop_name>/loop.spec.yaml` (either with a self-written `adapter.py` or requesting CI/agent generation via `loopforge build`).
 2. Reviewers **do not** have to audit complex streaming C/Python plumbing—they review the ~50-line `loop.spec.yaml` (core tool versions, convergence rule, parity thresholds) and the CI-generated `EVAL_REPORT.md` proving parity against the unmodified reference tool.
-3. On merge, CI tags the release, updates `registry.json`, and publishes the container + Galaxy/Nextflow wrappers.
+3. On merge, CI tags the release, updates `registry.json`, and publishes the container + Galaxy ToolShed wrappers (with optional downstream workflow-target exports).
 
 ---
 

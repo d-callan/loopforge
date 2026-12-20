@@ -17,11 +17,11 @@ Two complementary ideas point toward a safer, more scalable way to build scienti
 Focaloops demonstrates that the closed-loop pattern works across six core modalities, but without shared infrastructure and an automated parity harness, anyone wanting a **seventh** loop (e.g., single-cell, spatial, viral tiling, long-read methylation) is back to hand-writing complex streaming pipes or pointing an unconstrained coding agent at a blank repository and hoping it does not silently introduce sampling bias or drop rare signals.
 
 **LoopForge** bridges that gap:
-- **Deterministic Runtime & Lowering (`loopforge/runtime`, `loopforge/lowering`):** Pre-verified primitives for wave streaming, coordinate-sort bias guards, zero-BAM FIFO pipes, bounded-RAM accumulators, convergence gates, `.focaloop.tar.zst` Parquet archives, and packaging (containers, Bioconda, Galaxy XML, Nextflow). The agent never reinvents systems plumbing.
+- **Deterministic Runtime & Lowering (`loopforge/runtime`, `loopforge/lowering`):** Pre-verified primitives for wave streaming, coordinate-sort bias guards, zero-BAM FIFO pipes, bounded-RAM accumulators, convergence gates, `.focaloop.tar.zst` Parquet archives, and packaging (containers, Bioconda, Galaxy XML scaffolds, with optional extensions for other workflow engines like Nextflow). The agent never reinvents systems plumbing.
 - **Declarative Scientific Spec (`loop.spec.yaml`):** A small, human-auditable contract pinning the untouched community tool(s), convergence metric/threshold, forbidden intermediates, and reference parity requirements.
 - **Constrained Agentic Builder (`loopforge build`):** Scoped strictly to writing the thin `DomainAdapter` (CLI flag mapping, in-memory filter predicate, output parser) and repairing it against structured test failures.
 - **Reference-Parity Evaluation Harness (`loopforge eval`):** Automatically runs the generated loop side-by-side against the unmodified full-depth reference tool—checking global and rare-tail concordance, sampling-order invariance, zero-BAM compliance, resource reductions, and Parquet archive integrity.
-- **Companion Community Registry (`loopforge-registry`):** A central, IWC/nf-core-style home where specs, generated loops, and their verified evaluation reports live together.
+- **Companion Community Registry (`loopforge-registry`):** A central, Galaxy IWC-style home where specs, generated loops, and their verified evaluation reports live together.
 
 ## Built for Community Contribution, Iteration & Inspection
 
@@ -29,7 +29,7 @@ LoopForge is designed so domain scientists—not just systems engineers—can **
 
 - **Generate new loops from a ~50-line spec:** Write a `loop.spec.yaml` naming the pinned community tool(s), convergence rule, and parity thresholds, then let `loopforge build` generate only the thin `DomainAdapter` on top of the pre-verified streaming runtime.
 - **Iterate safely with instant parity checks:** Want to tighten a convergence threshold, add a focus-pass filter, or bump a tool version? Change the spec or adapter and run `loopforge eval` to get an immediate side-by-side comparison against the unmodified full-depth tool (global concordance, rare-tail retention, order-invariance, temp-disk/CPU savings).
-- **One inspectable home for loops *and* their evals (`loopforge-registry`):** Every contributed loop lives in a single directory alongside its `loop.spec.yaml`, generated Galaxy/Nextflow wrappers, and CI-signed `EVAL_REPORT.md` / `eval_report.json`. Reviewers and users don't have to take an agent's word for it—they can inspect the exact scientific contract, the reference datasets tested, and the parity numbers right next to the module.
+- **One inspectable home for loops *and* their evals (`loopforge-registry`):** Every contributed loop lives in a single directory alongside its `loop.spec.yaml`, Galaxy wrapper scaffolds (and any optional workflow-engine exports), and CI-signed `EVAL_REPORT.md` / `eval_report.json`. Reviewers and users don't have to take an agent's word for it—they can inspect the exact scientific contract, the reference datasets tested, and the parity numbers right next to the module.
 
 ## Documentation
 
