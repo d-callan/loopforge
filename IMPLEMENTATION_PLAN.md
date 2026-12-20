@@ -93,15 +93,17 @@ data_assets:                       # Optional external reference panels/sketches
     allow_user_override: true      # User override requires explicit --resource-<key>-release identity
 
 backends:                          # Optional swappable statistical backends (anti-abstraction: only real categories)
-  de:
+  de:                              # Query modes like de_contrast dispatch through this category
     default: "pydeseq2"
     optional: ["edger"]            # Heavy opt-in deps (e.g. R) checked via Backend.available()
 
 input_contract:
   formats: ["fastq.gz", "cram", "sra", "logan_unitig"]
   coordinate_sorted_allowed: false   # If false, runtime rejects sorted unindexed FASTQ
+  slice_strategy: "random_block"    # Required when coordinate_sorted_allowed: false (anti chr1-bias)
   pilot_reads: 50000
-  wave_byte_budget: 67108864       # Byte-budgeted transport (64 MiB/wave) alongside read counts
+  wave_byte_budget: 67108864       # Max bytes fetched per wave; adapters may also cap records/wave
+  samples: "--samples <sheet.tsv>"  # sample_id → input URI(s); populates state_schema sample_id
 
 stages:
   sense_and_route:
@@ -125,7 +127,7 @@ stages:
     trigger: "after_convergence"
     description: "Mask settled abundant features (k=31) and stream remaining reads for rare tail"
 
-native_kernels: []                 # Optional pre-compiled C99/OpenMP helpers (declared, never LLM-generated)
+native_kernels: []                 # Entries: {name, artifact: <pkg path or sha256-verified asset>}; never LLM-generated
 
 outputs:
   primary_files: ["quant.tsv", "de_results.tsv"]
@@ -171,7 +173,7 @@ reference_eval:
 
 Implement with zero LLM calls and full unit test coverage.
 
-**`runtime/types.py`** defines the shared dataclasses every other module (and the `DomainAdapter` contract) uses: `ReadRecord` (name, seq, qual, mate info), `ReadBatch` (records + `network_bytes` + `local_bytes`), `PilotConfig` (detected layout/params), `FocusState` (settled-feature mask), `WaveObservation` (typed feature/sample deltas), and `Availability` (backend probe result: available / unavailable + reason).
+**`runtime/types.py`** defines the shared dataclasses every other module (and the `DomainAdapter` contract) uses: `ReadRecord` (name, seq, qual, mate info), `ReadBatch` (records + `network_bytes` + `local_bytes`), `PilotConfig` (detected layout/params), `FocusState` (settled-feature mask), `WaveObservation` (typed feature/sample deltas), `GateDecision` (converged, metric_value, wave_index, fraction_streamed), and `Availability` (backend probe result: available / unavailable + reason).
 
 **`registry.py`** is the single resolution point for: loop names + `aliases` → specs, `convergence_gate.metric` → `gates.py` evaluators, `backends.<category>` → `Backend` implementations, and `comparison` comparator names → `metrics.py` functions. Third-party `entry_points()` loading normalizes `SelectableGroups` (Python 3.10+) and wraps factories so resolution returns instances lazily — a broken plugin fails only on its own name.
 
@@ -219,8 +221,12 @@ from typing import Iterable
 
 
 class DomainAdapter(ABC):
+    def __init__(self, config: "AdapterConfig") -> None:
+        """Spec-derived params via SimpleNamespace-backed config (supports []/in/del)."""
+        self.config = config
+
     @abstractmethod
-    def sense_pilot(self, pilot_records: Iterable[bytes]) -> "PilotConfig":
+    def sense_pilot(self, pilot_records: Iterable["ReadRecord"]) -> "PilotConfig":
         """Inspect pilot slice; return layout/parameters for the core tool."""
 
     @abstractmethod
@@ -228,22 +234,22 @@ class DomainAdapter(ABC):
         self,
         pilot: "PilotConfig",
         wave_idx: int,
-        focus_mask_path: Path | None,
+        focus_mask_path: Path | None,  # runtime materializes FocusState here before focus waves
     ) -> list[str]:
         """Return exact CLI argv for the untouched core tool reading from stdin/FIFO."""
 
     @abstractmethod
     def filter_record(
         self,
-        record: bytes,
+        record: "ReadRecord",
         pilot: "PilotConfig",
         focus_state: "FocusState | None",
     ) -> bool:
         """Return True to pass record into the pipe, False to drop in memory."""
 
     @abstractmethod
-    def parse_tool_output(self, stdout_or_files: Path) -> "WaveObservation":
-        """Parse core tool output for this wave into standardized feature/sample deltas."""
+    def parse_tool_output(self, wave_output_dir: Path) -> "WaveObservation":
+        """Parse this wave's tool output dir into standardized feature/sample deltas."""
 
     def build_focus_mask(self, state: "Accumulator") -> "FocusState | None":
         """Optional: construct in-memory mask of settled features for focus pass."""
@@ -276,7 +282,7 @@ Executed standalone via `loopforge eval --spec <path> --adapter <path> --out <re
 
 1. **Baseline Run:** Executes `reference_eval.reference_command` in a clean temp directory using the pinned container; records wall time, CPU-s, peak RSS, and cumulative bytes written to disk.
 2. **Closed-Loop Run:** Executes the lowered loop on the same dataset(s); records the same resource metrics + wave count + stopping depth fraction.
-3. **Order-Invariance Run:** Executes the closed-loop run on a deterministically shuffled copy of the input stream (`ShuffledStreamer`) and measures result drift vs. the unshuffled closed-loop run.
+3. **Order-Invariance Run:** Executes the closed-loop run on a deterministically shuffled copy of the input stream (`ShuffledStreamer`) and measures result drift vs. the unshuffled closed-loop run. Applies to record-level sources; indexed/region-sliced sources (`.crai` windows, `logan_unitig`) are order-decoupled by construction and this check reports `SKIPPED`.
 4. **Concordance & Integrity Checks (`metrics.py`):**
    - Joins primary outputs vs. reference outputs on `comparison.join_keys` and applies the `comparison.columns` comparators (registered in the `metrics.py` comparator registry: `pearson_r`, `spearman_r`, `pearson_r_bottom_tertile`, `precision_recall_f1`, `jaccard`, `max_abs_delta`), each gated by its named threshold — resource thresholds (`min_temp_disk_reduction_x`, etc.) emit WARN unless `enforce_resource_thresholds: true`.
    - Archive validation: `.focaloop.tar.zst` unpacks cleanly, `sha256` manifest verifies, `loopforge query` returns non-empty valid rows for every declared `query_modes` entry.
@@ -289,8 +295,9 @@ Executed standalone via `loopforge eval --spec <path> --adapter <path> --out <re
 - `loopforge validate-spec <spec.yaml>`
 - `loopforge build --spec <spec.yaml> --out <dir> [--max-repairs 4] [--mock-llm]`
 - `loopforge eval --spec <spec.yaml> --adapter <adapter.py> --out <report_dir>`
-- `loopforge run --spec <spec.yaml> --adapter <adapter.py> --inputs <...> [--full-depth]`
-- `loopforge query <archive.focaloop.tar.zst> --sql "<query>" [--alpha-spend 0.05]`
+- `loopforge run --spec <spec.yaml> --adapter <adapter.py> --samples <sheet.tsv> [--full-depth]`
+- `loopforge run --loop <name> --samples <sheet.tsv>` — resolves spec + verified adapter via `registry.py` (installed package or `LOOPFORGE_REGISTRY`)
+- `loopforge query <archive.focaloop.tar.zst> --mode <query_mode> [--sql "<query>"] [--alpha-spend 0.05]` — `--sql` implies `warm_sql`; other modes dispatch through declared `query_modes`/`backends`
 
 ---
 
